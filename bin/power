@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# power - CPU / GPU / Wi-Fi power profile manager
+#          (Intel HD 630, intel_pstate, RAPL, Hyprland)
+#
+#   power                  menu
+#   power 0|unlock         power lock hatao (hardware max)
+#   power 1|healthy        battery profile: 15W, powersave, no turbo, low-power
+#   power 2|gaming         plugged profile: 40W, performance, turbo, performance
+#   power auto             AC dekh kar healthy ya gaming lagao (udev isi ko call karta hai)
+#   power wifi-ps [y|n]    Wi-Fi power saving on/off
+#   power status           abhi ki asli values dikhao
+#   power focus            Hyprland focus watcher (user service isi ko chalati hai)
+#   power focus-once       focus tweak abhi ek dafa lagao
+set -u
+
+RAPL=/sys/class/powercap/intel-rapl:0
+CPUS=/sys/devices/system/cpu
+PSTATE=$CPUS/intel_pstate
+GPU=/sys/class/drm/card0
+PLATFORM=/sys/firmware/acpi/platform_profile
+STATE=/run/power-profile          # current profile, focus watcher ye padhta hai
+NM_CONF=/etc/NetworkManager/conf.d/99-wifi-powersave.conf
+
+FAIL=0
+OKN=0
+ok()   { OKN=$((OKN + 1)); echo "  [OK]   $*"; }
+bad()  { FAIL=1;           echo "  [FAIL] $*"; }
+skip() {                   echo "  [SKIP] $*"; }
+
+# ---------- root ----------
+need_root() {
+  [[ $EUID -eq 0 ]] && return 0
+  command -v sudo >/dev/null || { echo "error: sudo nahi mila"; exit 1; }
+  echo "Root chahiye, sudo se dobara chala raha hoon..."
+  exec sudo -- "$0" "$@"
+}
+
+# ---------- low-level helpers ----------
+
+# setv <file> <value>: ek sysfs file likho, phir read-back se verify karo
+setv() {
+  local f=$1 v=$2 now
+  if [[ ! -e $f ]]; then skip "$f (ye file is system par nahi)"; return; fi
+  echo "  \$ echo $v > $f"
+  if ! { echo "$v" > "$f"; } 2>/dev/null; then bad "likh nahi saka: $f"; return; fi
+  now=$(cat "$f" 2>/dev/null)
+  if [[ $now == "$v" ]]; then ok "$f = $now"; else bad "$f = $now (chahiye tha $v)"; fi
+}
+
+# setall <glob> <value>: glob ki sab files likho aur sab ko verify karo
+setall() {
+  local g=$1 v=$2 f n=0 good=0
+  for f in $g; do
+    [[ -e $f ]] || continue
+    n=$((n + 1))
+    if { echo "$v" > "$f"; } 2>/dev/null && [[ $(cat "$f" 2>/dev/null) == "$v" ]]; then
+      good=$((good + 1))
+    fi
+  done
+  if (( n == 0 )); then skip "$g (koi file nahi mili)"; return; fi
+  echo "  \$ echo $v > $g   ($n files)"
+  if (( good == n )); then ok "$g = $v ($good/$n)"; else bad "$g = $v sirf $good/$n par lagi"; fi
+}
+
+# gpu_max <MHz>: Intel GPU ki max frequency (naye aur purane kernel dono, koi bhi card)
+gpu_max() {
+  local f
+  for f in /sys/class/drm/card*/gt/gt*/rps_max_freq_mhz /sys/class/drm/card*/gt_max_freq_mhz; do
+    if [[ -e $f ]]; then setv "$f" "$1"; return; fi
+  done
+  skip "GPU max freq file nahi mili (dekho: ls /sys/class/drm/card*)"
+}
+
+# platform_set <naam>: sirf wohi naam likho jo platform_profile_choices mein ho
+platform_set() {
+  local want=$1 choices
+  choices=$(cat "${PLATFORM}_choices" 2>/dev/null)
+  if [[ -z $choices ]]; then skip "platform profile control nahi mila"; return; fi
+  if [[ " $choices " != *" $want "* && $want == low-power ]]; then want=quiet; fi
+  if [[ " $choices " != *" $want "* ]]; then
+    skip "platform '$want' available nahi (choices: $choices)"
+    return
+  fi
+  setv "$PLATFORM" "$want"
+}
+
+ac_online() {
+  local f d
+  for f in /sys/class/power_supply/*/online; do
+    [[ -r $f ]] || continue
+    d=$(dirname "$f")
+    if [[ $(cat "$d/type" 2>/dev/null) == Mains && $(cat "$f" 2>/dev/null) == 1 ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ---------- profiles ----------
+
+apply_profile() {
+  local name=$1 limit gov epp pct noturbo plat gpu_mhz
+  case $name in
+    unlock)  limit=max;      gov=none;        epp=balance_performance; pct=100; noturbo=0; plat=balanced;    gpu_mhz=1150 ;;
+    healthy) limit=15000000; gov=powersave;   epp=balance_power;       pct=60;  noturbo=1; plat=low-power;  gpu_mhz=600  ;;
+    gaming)  limit=40000000; gov=performance; epp=performance;         pct=100; noturbo=0; plat=performance; gpu_mhz=1150 ;;
+    *) echo "error: profile '$name' pehchana nahi"; exit 1 ;;
+  esac
+
+  echo "Profile '$name' apply ho raha hai..."
+
+  echo "[1] Long-term power limit (RAPL)"
+  if [[ $limit == max ]]; then
+    limit=$(cat "$RAPL/constraint_0_max_power_uw" 2>/dev/null)
+  fi
+  setv "$RAPL/constraint_0_power_limit_uw" "$limit"
+  echo "  (short-term constraint_1 chhoda gaya: hardware max 0)"
+
+  echo "[2] CPU governor"
+  if [[ $gov != none ]]; then
+    setall "$CPUS/cpu[0-9]*/cpufreq/scaling_governor" "$gov"
+  else
+    skip "governor is profile mein nahi badalta"
+  fi
+
+  echo "[3] Energy performance preference (EPP)"
+  setall "$CPUS/cpu[0-9]*/cpufreq/energy_performance_preference" "$epp"
+
+  echo "[4] CPU max performance % (intel_pstate)"
+  setv "$PSTATE/max_perf_pct" "$pct"
+
+  echo "[5] Turbo boost (1 = off)"
+  setv "$PSTATE/no_turbo" "$noturbo"
+
+  echo "[6] Platform profile"
+  platform_set "$plat"
+
+  echo "[7] GPU max frequency (HD 630)"
+  gpu_max "$gpu_mhz"
+
+  echo "[8] Profile state"
+  echo "  \$ echo $name > $STATE"
+  if { echo "$name" > "$STATE"; } 2>/dev/null; then
+    ok "$STATE = $name"
+  else
+    bad "state file likh nahi saka: $STATE"
+  fi
+
+  echo
+  if (( FAIL == 0 )); then
+    echo "Done: '$name' active hai. (OK: $OKN)"
+  else
+    echo "Kuch fail hua, upar ka output dekho. (OK: $OKN)"
+  fi
+  echo "Note: focus tweaks agle window switch par lagenge. Abhi lagane ke liye: power focus-once"
+  exit "$FAIL"
+}
+
+profile() {
+  local name=$1
+  need_root "$name"
+  if [[ $name == auto ]]; then
+    if ac_online; then name=gaming; else name=healthy; fi
+    echo "AC state: $(ac_online && echo plugged || echo battery) -> $name"
+  fi
+  apply_profile "$name"
+}
+
+# ---------- wi-fi ----------
+
+wifi_ps() { # on | off
+  local mode=$1 iface found=0 val
+  command -v iw >/dev/null || { bad "iw install nahi hai"; return; }
+
+  for iface in $(iw dev | awk '$1=="Interface"{print $2}'); do
+    found=1
+    echo "  \$ iw dev $iface set power_save $mode"
+    if { iw dev "$iface" set power_save "$mode"; } 2>/dev/null; then
+      now=$(iw dev "$iface" get power_save | awk '{print $3}')
+      ok "$iface power_save = $now"
+    else
+      bad "$iface par power_save set nahi hua"
+    fi
+  done
+  (( found )) || skip "koi Wi-Fi interface nahi mila"
+
+  if [[ -d /etc/NetworkManager/conf.d ]]; then
+    val=2; [[ $mode == on ]] && val=3
+    printf '[connection]\nwifi.powersave = %s\n' "$val" > "$NM_CONF"
+    echo "  \$ write $NM_CONF (wifi.powersave = $val)"
+    ok "NetworkManager config likhi (reboot ke baad bhi rahegi)"
+  fi
+  exit "$FAIL"
+}
+
+# ---------- status ----------
+
+status() {
+  local i pl
+  pl=$(cat "$RAPL/constraint_0_power_limit_uw" 2>/dev/null)
+  echo "Profile   : $(cat "$STATE" 2>/dev/null || echo 'set nahi')"
+  echo "AC        : $(ac_online && echo plugged || echo battery)"
+  echo "Governor  : $(cat "$CPUS/cpu0/cpufreq/scaling_governor" 2>/dev/null)"
+  echo "EPP       : $(cat "$CPUS/cpu0/cpufreq/energy_performance_preference" 2>/dev/null)"
+  echo "RAPL PL1  : $(( ${pl:-0} / 1000000 ))W"
+  echo "Turbo     : $([[ $(cat "$PSTATE/no_turbo" 2>/dev/null) == 1 ]] && echo off || echo on)"
+  echo "Platform  : $(cat "$PLATFORM" 2>/dev/null)"
+  for i in $(iw dev 2>/dev/null | awk '$1=="Interface"{print $2}'); do
+    echo "Wi-Fi PS  : $i $(iw dev "$i" get power_save 2>/dev/null | awk '{print $3}')"
+  done
+  echo "Focus svc : $(systemctl --user is-active power-focus.service 2>/dev/null || echo 'chal nahi rahi')"
+}
+
+# ---------- focus (Hyprland) ----------
+
+# unit_of <pid>: process ka systemd unit naam (app-*.service / app-*.scope)
+unit_of() {
+  local u
+  u=$(awk -F: '$1=="0"{print $3}' "/proc/$1/cgroup" 2>/dev/null)
+  u=${u##*/}
+  [[ $u == app-* ]] || return 1
+  echo "$u"
+}
+
+# focus_apply: focused window ko zyada CPU weight, baaki sab ko kam
+focus_apply() {
+  local prof base hi focus_pid pid unit w
+  prof=$(cat "$STATE" 2>/dev/null); prof=${prof:-healthy}
+  if [[ $prof == gaming ]]; then base=100; hi=300; else base=20; hi=200; fi
+
+  focus_pid=$(hyprctl activewindow -j 2>/dev/null | jq -r '.pid // 0')
+  hyprctl clients -j 2>/dev/null | jq -r '.[].pid' | sort -u | while read -r pid; do
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    unit=$(unit_of "$pid") || continue
+    if [[ $pid == "$focus_pid" ]]; then w=$hi; else w=$base; fi
+    if systemctl --user set-property --runtime "$unit" CPUWeight="$w" 2>/dev/null; then
+      echo "[focus] $unit CPUWeight=$w ($prof)"
+    else
+      echo "[focus] $unit set nahi hua"
+    fi
+  done
+}
+
+focus_loop() {
+  : "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR set nahi hai}"
+  : "${HYPRLAND_INSTANCE_SIGNATURE:=$(ls -t "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -1)}"
+  local sock="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock"
+  [[ -S $sock ]] || { echo "error: Hyprland socket nahi mila: $sock"; exit 1; }
+  echo "[focus] socket: $sock"
+  focus_apply
+  socat -u "UNIX-CONNECT:$sock" - | while IFS= read -r ev; do
+    case $ev in
+      activewindowv2*|openwindow*|closewindow*|movewindow*|workspace*) focus_apply ;;
+    esac
+  done
+}
+
+# ---------- dispatch ----------
+
+MODE=${1:-}
+if [[ -z $MODE ]]; then
+  echo "Mode select karo:"
+  echo "  0) unlock    1) healthy (battery)    2) gaming (plugged)"
+  echo "  a) auto      w) wifi-ps              s) status"
+  read -rp "Choice: " MODE
+fi
+
+case $MODE in
+  0|unlock)   profile unlock ;;
+  1|healthy)  profile healthy ;;
+  2|gaming)   profile gaming ;;
+  a|auto)     profile auto ;;
+  w|wifi-ps)
+    ans=${2:-}
+    [[ -z $ans ]] && read -rp "Wi-Fi power saving on karni hai? (y/n): " ans
+    case ${ans,,} in
+      y) need_root wifi-ps y; wifi_ps on ;;
+      n) need_root wifi-ps n; wifi_ps off ;;
+      *) echo "error: y ya n likho"; exit 1 ;;
+    esac ;;
+  s|status)   status ;;
+  focus)      focus_loop ;;
+  focus-once) focus_apply ;;
+  -h|--help)  sed -n '2,12p' "$0" ;;
+  *) echo "error: '$MODE' valid nahi hai (-h dekho)"; exit 1 ;;
+esac

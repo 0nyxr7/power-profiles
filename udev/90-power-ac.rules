@@ -1,0 +1,3 @@
+# Charger lagne ya hatne par power profile khud badle.
+# Install: sudo cp 90-power-ac.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+SUBSYSTEM=="power_supply", ACTION=="change", ATTR{type}=="Mains", RUN+="/usr/local/bin/power auto"
